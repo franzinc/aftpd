@@ -97,11 +97,6 @@ clean: FORCE
 tarball: all
 	tar zcf aftpd.tar.gz aftpd
 
-dist: tarball
-	tar zcf $(installer-package) \
-		aftp.tar.gz \
-		aftpd.service
-
 src-tarball: FORCE
 	rm -fr aftpd-$(version) aftpd-$(version).tar.gz
 	mkdir aftpd-$(version)
@@ -141,6 +136,13 @@ ifeq ($(REMOVE_PREVIOUS_VERSIONS),yes)
 endif
 	scp -p RPMS/$(ARCH)/aftpd-$(version)-*.rpm root@$(REPOHOST):$(REPODIR)
 	ssh root@$(REPOHOST) "createrepo -s sha -q --update $(REPODIR)"
+
+dist: FORCE
+	if test -z "$(DISTDIR)"; then \
+	    echo DISTDIR is not defined; \
+	    exit 1; \
+	fi
+	cp -p RPMS/$(ARCH)/aftpd-$(version)-*.rpm $(DISTDIR)
 
 test: FORCE
 	./test.sh
