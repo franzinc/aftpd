@@ -7,7 +7,65 @@
 
 (in-package :user)
 
-(defvar *ftpd-version* "1.1.3")
+(defvar *ftpd-version* "1.2.0")
+
+;;; Security hardening notes (2026-12).  Summary of what was changed and
+;;; why; details are in comments at each site.
+;;;
+;;;  - Restricted users: within-dir-p was a plain string-prefix test, so
+;;;    a user restricted to /home/bob could reach /home/bobby.  It now
+;;;    requires a "/" boundary.
+;;;  - RNFR/RNTO, SITE CHMOD and STAT <file> passed the raw client string
+;;;    to the OS instead of the bounds-checked canonical path.  The raw
+;;;    string could differ (e.g. "~root/x" is expanded by ACL, and ".."
+;;;    is resolved physically by the kernel but lexically by
+;;;    make-full-path).  They now use the canonical path.
+;;;  - Conversions (RETR foo.tar.gz) passed a client-chosen name to tar
+;;;    etc., where a name starting with "-" became an option.  With GNU
+;;;    tar 1.34, "RETR --files-from=LIST.tar" made tar archive the files
+;;;    named in LIST (a file the client can upload), including files
+;;;    outside a restricted user's area.  Which options are usable this
+;;;    way depends on the program and version, so none may get through.
+;;;    STAT <file> had the same problem with ls.  Arguments can no
+;;;    longer start with "-".
+;;;  - Anonymous login continued even when chroot() failed, giving the
+;;;    anonymous user the whole file system.  It now disconnects.
+;;;  - Privileges were only dropped with seteuid, so the real uid stayed
+;;;    0.  Any code run in the session (including conversion programs and
+;;;    anything they spawn) could get root back and escape the anonymous
+;;;    chroot.  Privileges are now dropped permanently, unless
+;;;    *retain-root-for-port-20* is set; active-mode data connections
+;;;    then come from an unprivileged port instead of port 20.
+;;;  - Logins to accounts with locked/empty password fields are refused,
+;;;    and accounts listed in *denied-users* (default: root) can't log in.
+;;;    Listing *anonymous-ftp-account* there disables anonymous FTP.
+;;;  - Commands containing control characters (bare LF, NUL, ...) are
+;;;    rejected, which stops log injection and NUL-truncated file names.
+;;;    Leading spaces before a command are ignored, so " PASS x" is
+;;;    parsed as PASS and its password masked in the log.
+;;;  - PORT validates each number (0-255), PASV gives up after a bounded
+;;;    number of tries, and each connection gets a fresh random state
+;;;    (previously all children shared the parent's state, so PASV ports
+;;;    were predictable).
+;;;  - *maxusers* is also enforced when a client connects, not just at
+;;;    PASS, so unauthenticated clients can't fork unlimited processes.
+;;;    Zombie (exited, unreaped) sessions no longer count toward it.
+;;;  - Message files (welcome.msg, .message) are read with a hard limit
+;;;    on characters and lines, so a symlink to /dev/zero or a huge file
+;;;    can't exhaust memory.
+;;;  - The pids file is read with *read-eval* bound to nil.
+;;;  - An unhandled error while processing PASS is logged without a
+;;;    backtrace or condition text, which could contain the password.
+;;;  - Defensive bounds: parse-list-args no longer calls subseq past the
+;;;    end of the string for "LIST -l" (options without a path), and
+;;;    hidden-file-p tolerates pathnames without a name.  Neither
+;;;    actually crashed on ACL 11 (its subseq returns "" there, and
+;;;    directory returns subdirectories with a name), but both relied on
+;;;    behavior standard Common Lisp doesn't guarantee.
+;;;
+;;; Known remaining limitation: restricted-user confinement is lexical, so
+;;; symbolic links inside a restricted user's tree can still point outside
+;;; it.  Use chroot (as anonymous FTP does) where real confinement matters.
 
 (eval-when (compile)
   (proclaim '(optimize (safety 1) (space 1) (speed 3) (debug 2))))
@@ -211,7 +269,9 @@
 		    :if-does-not-exist :create
 		    :direction :io)
      (with-stream-lock (,stream-sym)
-       (let ((,pids-list-sym (read ,stream-sym nil nil)))
+       ;; Never let the reader evaluate #. forms from the pids file.
+       (let ((,pids-list-sym (let ((*read-eval* nil))
+			       (read ,stream-sym nil nil))))
 	 ,@body
 	 (file-position ,stream-sym 0)
 	 (format ,stream-sym "~A~%" ,pids-list-sym)))))
@@ -220,14 +280,36 @@
   (with-pids-file (f pids)
     (pushnew (getpid) pids)))
 
-;; returns the number of active pids.  
+;; True if PID is a zombie (exited but not yet reaped).  Uses Linux's
+;; /proc/<pid>/stat, whose third field is the state ("Z" for zombie);
+;; the command name before it is in parentheses and may itself contain
+;; spaces or ")", so the last ")" is searched for.  On systems without
+;; /proc this returns nil, i.e. the old kill(pid, 0) behavior.
+(defun zombie-process-p (pid)
+  (ignore-errors
+   (with-open-file (s (format nil "/proc/~D/stat" pid))
+     (let* ((line (read-line s nil ""))
+	    (rp (position #\) line :from-end t)))
+       (and rp
+	    (< (+ rp 2) (length line))
+	    (char= (schar line (+ rp 2)) #\Z))))))
+
+;; returns the number of active pids.
 ;; also updates the pids file w/ the active list.
+;;
+;; Session processes are orphaned (see with-orphaned-child) and are
+;; reaped by init.  Where nothing reaps them (e.g. a container whose
+;; PID 1 isn't an init), finished sessions stay zombies, and kill(pid,
+;; 0) succeeds on a zombie.  Without the zombie test, the dead sessions
+;; would count against *maxusers* and, after that many connections,
+;; every client would be refused.
 (defun probe-pids-file ()
   (let (active)
     (with-pids-file (f pids)
       (dolist (pid pids)
-	(when (handler-case (kill pid 0)
-		(error () nil))
+	(when (and (handler-case (kill pid 0)
+		     (error () nil))
+		   (not (zombie-process-p pid)))
 	  (push pid active)))
       (setf pids active))
     (length active)))
@@ -290,6 +372,11 @@
 ;;;
 
 (defparameter *outlinestream* 'outlinestream-not-bound)
+
+;; True while a command whose arguments must not be logged (PASS) is
+;; being handled.  Bound in dispatch-cmd, read by the error handler in
+;; ftpd-main.
+(defvar *sensitive-command* nil)
 
 ;; never call outline w/ a first argument that is anything
 ;; but a format string.  This macro checks for that situation
@@ -369,9 +456,18 @@
 	    (return :eof))
 	
 	(if (and (char= char #\newline) (eq lastchar #\return))
-	    (return (if longline 
-			:line-too-long
-		      (subseq buffer 0 (1- pos)))))
+	    (return
+	      (cond
+	       (longline :line-too-long)
+	       ;; Reject control characters (bare LF, NUL, ESC, DEL...)
+	       ;; anywhere in the command.  They allow log injection and
+	       ;; NUL-truncated file names, and no FTP command needs them.
+	       ((find-if #'(lambda (c)
+			     (let ((code (char-code c)))
+			       (or (< code 32) (= code 127))))
+			 buffer :end (1- pos))
+		:bad-characters)
+	       (t (subseq buffer 0 (1- pos))))))
 
 	;;; XXX -- telnet sequences.  Stripped and ignored.
 	;;; XXX -- (two-byte sequences, only)
@@ -403,28 +499,63 @@
   (with-open-logs ()
     
     ;; Each connection should have its own random state (used by
-    ;; the PASV command to generate port numbers.  
-    (make-random-state t)
+    ;; the PASV command to generate port numbers.
+    ;; The result must be installed in *random-state*; previously it
+    ;; was discarded, so every child used a copy of the parent's state
+    ;; and chose the same, predictable sequence of PASV ports.
+    (setq *random-state* (make-random-state t))
 
     (let ((client (make-instance 'client :sock sock))
 	  (*outlinestream* sock)
 	  (*locale* (find-locale :c))
 	  (*print-pretty* nil))
-      
+
       (ftp-log-client client "Connected~%")
-    
+
       (handler-bind 
 	  ;; FIXME: Don't backtrace on socket errors
 	  ((error #'(lambda (e) 
-		      (let ((backtrace 
-			     (with-output-to-string (s)
-			       (format s "Unhandled error: ~a~%" e)
-			       (format s "Backtrace:~%")
-			       (top-level.debug:zoom s :count nil :all t))))
-			(ftp-log-client client "~a~%" backtrace))
+		      (if* *sensitive-command*
+			 then ;; The backtrace shows function arguments
+			      ;; (cmd-pass's includes the cleartext
+			      ;; password), and the condition's text may
+			      ;; print them too.  Log only the type.
+			      (ftp-log-client 
+			       client
+			       "Unhandled error (~s) during PASS; ~
+backtrace suppressed to keep the password out of the log~%"
+			       (type-of e))
+			 else
+			      (let ((backtrace 
+				     (with-output-to-string (s)
+				       (format s "Unhandled error: ~a~%" e)
+				       (format s "Backtrace:~%")
+				       (top-level.debug:zoom s :count nil :all t))))
+				(ftp-log-client client "~a~%" backtrace)))
 		      (return-from ftpd-main))))
 	
 	(umask (client-umask client))
+
+	;; Enforce the connection limit before login, too.  Otherwise
+	;; unauthenticated clients can fork an unlimited number of server
+	;; processes (each one a full Lisp image).  The count includes
+	;; this process, hence `>'.  (Inside the handler-bind so that an
+	;; error here is logged and ends the session cleanly.)
+	(when *maxusers*
+	  (let ((numclients (probe-pids-file)))
+	    (when (> numclients *maxusers*)
+	      (ftp-log-client client "Connection limit (~D) exceeded.~%"
+			      *maxusers*)
+	      ;; Send *toomanymsg* first, as "421-" continuation lines,
+	      ;; like the check in cmd-pass does.  This check uses the
+	      ;; same count and runs first, so it is normally the one that
+	      ;; fires; without this the configured message would
+	      ;; effectively never be shown.
+	      (ignore-errors
+	       (dump-msg client "421" *toomanymsg*)
+	       (outline "421 Connection limit exceeded; try again later."))
+	      (return-from ftpd-main))))
+
 	(outline "220 ~A" *banner*)
 	(loop
 	  (let ((req (get-request client)))
@@ -435,21 +566,39 @@
 		    (ignore-errors ;; in case the connection disappeared
 		     (outline "421 Timeout: closing control connection."))
 		    (return (cleanup client "Timeout")))
-	    (if (eq req :line-too-long)
-		(outline "500 Command line too long! Request ignored")
-	      (if (eq (dispatch-cmd client req) :quit)
-		  (return (cleanup client "QUIT"))))))))))
+	    (cond
+	     ((eq req :line-too-long)
+	      (outline "500 Command line too long! Request ignored"))
+	     ((eq req :bad-characters)
+	      ;; Don't log the line itself: it is what we refuse to log.
+	      (ftp-log-client client "Command with control characters rejected~%")
+	      (outline "500 Invalid characters in command. Request ignored"))
+	     ((eq (dispatch-cmd client req) :quit)
+	      (return (cleanup client "QUIT"))))))))))
   
 (defun dispatch-cmd (client cmdstring)
   (block nil
+    ;; Per RFC 959 a command line starts with the command code, so no
+    ;; legitimate command begins with a space.  Strip leading spaces
+    ;; once, here, so that " PASS secret" is parsed as PASS (and its
+    ;; password masked in the log below) instead of being rejected and
+    ;; logged verbatim.  Only leading spaces: everything after the first
+    ;; separator is the argument, and a password or file name may
+    ;; legitimately begin or end with a space.
+    (setf cmdstring (string-left-trim " " cmdstring))
     (let ((spacepos (position #\space cmdstring))
 	  cmdname
 	  entry)
       (if (null spacepos)
 	  (setf cmdname cmdstring)
 	(setf cmdname (subseq cmdstring 0 spacepos)))
-      
-      (if (and (not (anonymous client)) 
+
+      ;; Mask passwords.  This runs before the *cmds* lookup, but an
+      ;; exact match on cmdname is still enough: leading spaces were
+      ;; stripped above, so a PASS command always parses to cmdname
+      ;; "pass".  A line like "PASSX secret" isn't a PASS command, is
+      ;; logged as is and gets a 500; the client mistyped it.
+      (if (and (not (anonymous client))
 	       (equalp cmdname "pass"))
 	  (ftp-log-client client "PASS XXXXXX~%")
 	(ftp-log-client client "~A~%" cmdstring))
@@ -462,10 +611,22 @@
       (if (and (cmd-must-be-logged-in entry)
 	       (not (logged-in client)))
 	  (return (outline "530 Please login with USER and PASS.")))
-      (funcall (cmd-handler entry) client 
-	       (if spacepos
-		   (subseq cmdstring (1+ spacepos))
-		 "")))))
+      ;; Mark PASS as sensitive for the duration of its handler, so the
+      ;; error handler in ftpd-main won't log a backtrace (see there).
+      ;; Only PASS's frames hold the password: once cmd-pass returns,
+      ;; nothing on the stack refers to it, so later errors are safe to
+      ;; backtrace.
+      ;; An exact (case-insensitive) match is enough here: by this point
+      ;; cmdname has been found in *cmds*, so it is exactly one of the
+      ;; known command names, and only PASS matches.  Anything merely
+      ;; starting with "PASS" (e.g. "PASSX secret") was rejected with a
+      ;; 500 above, and the 500/502/530 replies and the log line can't
+      ;; produce a backtrace.  Other handlers never receive a password.
+      (let ((*sensitive-command* (equalp cmdname "pass")))
+	(funcall (cmd-handler entry) client 
+		 (if spacepos
+		     (subseq cmdstring (1+ spacepos))
+		   ""))))))
 
 (defun cleanup (client reason)
   (ftp-log-client client "Disconnected (~a).~%" reason)
@@ -540,16 +701,26 @@
 	      (ftp-log-client client "Connection limit (~D) exceeded.~%" *maxusers*)
 	      (return :quit))
       
-      (if* (anonymous client)
+      ;; The denied check must come before the anonymous branch: for an
+      ;; anonymous login (user client) is *anonymous-ftp-account*, and
+      ;; listing that account in *denied-users* disables anonymous FTP
+      ;; (as config.cl documents).  A denied anonymous login falls
+      ;; through to the failure branch below.
+      (if* (and (anonymous client)
+		(not (member (user client) *denied-users* :test #'string=)))
 	 then (setf (anonymous client) pass)
        elseif (or (null pwent) ;; unknown user
+		  ;; Accounts in *denied-users* (e.g. root) may never log
+		  ;; in.  This fails exactly like a bad password, so the
+		  ;; response doesn't reveal which accounts are denied.
+		  (member (user client) *denied-users* :test #'string=)
 		  ;; or not in test mode and password doesn't check out
 		  (and (not *test*)
 		       ;; FIXME: Add PAM support
-		       (not (string= (pwent-passwd pwent)
-				     (crypt pass (pwent-passwd pwent))))))
+		       (not (password-matches-p pass (pwent-passwd pwent)))))
 	 then (ftp-log-client client "Login failed for user ~s~%" (user client))
 	      (setf (user client) nil)
+	      (setf (anonymous client) nil)
 	      (setf (pwent client) nil)		  
 	      (sleep *badpwdelay*)
 	      (outline "530 Login incorrect.")
@@ -563,7 +734,12 @@
       (setf (pwd client) (pwent-dir pwent))
 
       (if* (anonymous client)
-	 then (anonymous-setup client)
+	 then ;; anonymous-setup returns nil if chdir/chroot failed (it
+	      ;; has already sent a 421).  Previously the return value was
+	      ;; ignored, and the login went ahead outside the chroot,
+	      ;; giving the anonymous user the whole file system.
+	      (when (null (anonymous-setup client))
+		(return :quit))
 	 else ;; If *restricted-users* is 't', then all users are
 	      ;; restricted except for those in the *unrestricted-users*
 	      ;; list.   Otherwise, a user is restricted if he/she is
@@ -580,21 +756,10 @@
       
       (when (not *test*)
 	;; Set up
-	(handler-case (setegid (pwent-gid pwent))
+	(handler-case (drop-privileges (user client) pwent)
 	  (error (c)
-	    (ftp-log-client client "Failed to setegid(~D): ~a~%" (pwent-gid pwent) c)
-	    (outline "421 Local configuration error.")
-	    (return :quit)))
-      
-	(handler-case (initgroups (user client) (pwent-gid pwent))
-	  (error (c)
-	    (ftp-log-client client "Failed to initgroups (~a)~%" c)
-	    (outline "421 Local configuration error.")
-	    (return :quit)))
-      
-	(handler-case (seteuid (pwent-uid pwent))
-	  (error (c)
-	    (ftp-log-client client "Failed to seteuid(~D): ~a~%" (pwent-uid pwent) c)
+	    (ftp-log-client client "Failed to drop privileges to ~s: ~a~%"
+			    (user client) c)
 	    (outline "421 Local configuration error.")
 	    (return :quit))))
       
@@ -617,6 +782,51 @@
       (cleanup-data-connection client) 
       (dump-msg client "230" *welcome-msg-file*)
       (outline "230 User ~A logged in." (user client)))))
+
+;; Returns true if PASS (the cleartext password) matches HASH (the
+;; passwd/shadow password field).  Refuses outright when HASH can't be
+;; a real crypt() result: empty (a password-less account would accept
+;; anything), "x" (shadow entry missing), "!..." or "*..." (locked or
+;; disabled accounts), or too short to hold a salt.  Without this, the
+;; result depended on how the system's crypt() treats such salts.  A
+;; nil result from crypt (which it returns on error) never matches.
+(defun password-matches-p (pass hash)
+  (and (stringp hash)
+       ;; Rejects "" and "x" (and anything else too short for a salt).
+       (>= (length hash) 2)
+       (not (member (schar hash 0) '(#\! #\*)))
+       (let ((crypted (crypt pass hash)))
+	 (and (stringp crypted)
+	      (string= hash crypted)))))
+
+;; Switch to the logged-in user's uid/gid and supplementary groups.
+;; Signals an error on any failure; the caller then disconnects.
+;;
+;; By default this is permanent (setgid/setuid set the real, effective
+;; and saved ids), so nothing running in this process or its children
+;; can become root again.  This matters because the session runs
+;; external programs (conversions, ls), and because root can break out
+;; of the anonymous chroot.  The old behavior (seteuid only, keeping
+;; real uid 0 so that active-mode data connections could bind port 20)
+;; is available by setting *retain-root-for-port-20*, at that cost.
+(defun drop-privileges (user pwent)
+  (let ((uid (pwent-uid pwent))
+	(gid (pwent-gid pwent)))
+    (if* *retain-root-for-port-20*
+       then (setegid gid)
+	    (initgroups user gid)
+	    (seteuid uid)
+       else ;; Needs root, so it must come before setgid/setuid.
+	    (initgroups user gid)
+	    (setgid gid)
+	    (setuid uid)
+	    ;; Check that the drop really happened and can't be undone.
+	    (when (not (and (= (getuid) uid) (= (geteuid) uid)
+			    (= (getgid) gid) (= (getegid) gid)))
+	      (error "uid/gid not changed as expected"))
+	    (when (and (/= uid 0)
+		       (ignore-errors (seteuid 0) t))
+	      (error "was able to regain root after setuid(~D)" uid)))))
 
 (defun anonymous-setup (client)
   (block nil
@@ -647,18 +857,44 @@
 	 (if ,streamsym
 	     (close ,streamsym))))))
 
+;; Limits on message files (welcome.msg, .message, *toomanymsg*).
+;; Users control these files in their own directories, and a symlink to
+;; /dev/zero, or a huge file, would otherwise make read-line consume
+;; unbounded memory.
+;;
+;; The limit is enforced on the read itself: at most *max-message-bytes*
+;; characters are read and then split into lines.  Checks on the path
+;; (file type, stat size) can't enforce it: the file can be swapped
+;; between the check and the open, and devices report a length of 0.
+(defparameter *max-message-bytes* 65536)
+(defparameter *max-message-lines* 200)
+
 (defun dump-msg (client code file)
   (declare (ignore client))
   (block nil
     (if (or (null file)
-	    (null (probe-file file)))
+	    (null (probe-file file))
+	    ;; Only plain files (no devices, FIFOs or directories).  This
+	    ;; is a convenience filter, not the memory bound (see above).
+	    ;; It does keep the common case of a FIFO from blocking the
+	    ;; open, but a FIFO swapped in after this check can still make
+	    ;; the open wait for a writer; that stalls only this session.
+	    (not (eq :file (excl::filesys-type file))))
 	(return))
-    (ftp-with-open-file 
+    (ftp-with-open-file
      (f errno file)
-     (if f
-	 (let (line)
-	   (while (setf line (read-line f nil nil))
-		  (outline "~A-~A" code line)))))))
+     (when f
+       (let* ((buf (make-string *max-message-bytes*))
+	      (end (read-sequence buf f))
+	      (start 0)
+	      (count 0))
+	 (while (and (< start end)
+		     (< count *max-message-lines*))
+	   (let ((nl (or (position #\newline buf :start start :end end)
+			 end)))
+	     (outline "~A-~A" code (subseq buf start nl))
+	     (incf count)
+	     (setf start (1+ nl)))))))))
 
 
 (defun cmd-pwd (client cmdtail)
@@ -685,6 +921,10 @@
       (setf d (parse-integer d))
       (setf e (parse-integer e))
       (setf f (parse-integer f))
+      ;; Each field is one byte.  Without this, e.g. "1,2,3,4,1000,0"
+      ;; produced a port number above 65535.
+      (if (notevery #'(lambda (n) (<= 0 n 255)) (list a b c d e f))
+	  (return (outline "501 Illegal PORT Command")))
       (let ((addr (logior (ash a 24) (ash b 16) (ash c 8) d))
 	    (port (logior (ash e 8) f)))
 	(if (or (not (= addr (socket:remote-host (client-sock client))))
@@ -701,12 +941,20 @@
 	(setf (pasv client) nil)
 	(outline "200 PORT command successful.")))))
 
+;; Maximum number of random ports cmd-pasv tries before giving up.
+(defparameter *pasv-max-tries* 100)
+
 (defun cmd-pasv (client cmdtail)
   (declare (ignore cmdtail))
   (cleanup-data-connection client)
-  (let (port sock)
-    (while (null sock)  
-      ;; XXX -- this could theoretically loop forever.  Need a loop limiter
+  (let (port sock (tries 0))
+    (while (null sock)
+      ;; Bounded, so a full port range can't make this loop forever.
+      (when (>= tries *pasv-max-tries*)
+	(ftp-log-client client "PASV: no free port after ~D tries~%" tries)
+	(return-from cmd-pasv
+	  (outline "425 Can't open passive connection.")))
+      (incf tries)
       (setf port
 	(+ (car *pasvrange*)
 	   (random (1+ (- (cdr *pasvrange*) (car *pasvrange*))))))
@@ -716,8 +964,10 @@
 				:local-host (socket:local-host (client-sock client))
 				:local-port port))
 	(socket-error (c)
+	  ;; `error', not `signal': if nothing handled a re-signalled
+	  ;; condition, `signal' returned nil and the loop kept going.
 	  (if (not (eq (stream-error-identifier c) :address-in-use))
-	      (signal c)
+	      (error c)
 	    nil))))
     (setf (pasv client) sock)
     (let ((addr (get-passive-ip-addr client)))
@@ -835,15 +1085,26 @@
 	    (return newsock))))))
 
 ;; This is covered by the with-timeout in establish-data-connection
+;; If *retain-root-for-port-20* is nil (the default), the process has
+;; permanently given up root (see drop-privileges), so it can't bind
+;; port 20.  The connection is then made from an unprivileged port
+;; chosen by the kernel, which clients accept.
 (defun make-active-connection (client)
-  (handler-case 
-      (with-root-privs ()
-	(socket:make-socket :remote-host (dataport-addr client)
-			    :remote-port (dataport-port client)
-			    :local-host (socket:local-host (client-sock client))
-			    :local-port *ftpdataport* 
-			    :reuse-address t
-			    :type :hiper))
+  (handler-case
+      (if* *retain-root-for-port-20*
+	 then (with-root-privs ()
+		(socket:make-socket
+		 :remote-host (dataport-addr client)
+		 :remote-port (dataport-port client)
+		 :local-host (socket:local-host (client-sock client))
+		 :local-port *ftpdataport*
+		 :reuse-address t
+		 :type :hiper))
+	 else (socket:make-socket
+	       :remote-host (dataport-addr client)
+	       :remote-port (dataport-port client)
+	       :local-host (socket:local-host (client-sock client))
+	       :type :hiper))
     (error (c)
       (ftp-log-client client "make-active-connection: make-socket failed; ~A~%" c)
       nil)))
@@ -886,7 +1147,23 @@
 	  (multiple-value-bind (conv realname)
 	      (conversion-match file)
 	    (if conv
-		(return (start-conversion client conv realname)))
+		;; The argument given to the conversion program:
+		;;  - a plain name in the current directory is passed as
+		;;    is (so archives keep their usual relative layout),
+		;;    but never starting with "-" (see safe-command-arg);
+		;;  - anything with a "/" is replaced by the canonical,
+		;;    bounds-checked absolute path, because the kernel
+		;;    resolves ".." physically, not lexically like
+		;;    make-full-path.
+		(let ((realfull (make-full-path (pwd client) realname)))
+		  (if (and (restricted client)
+			   (out-of-bounds-p client realfull))
+		      (return (outline "550 ~A: Permission denied." file)))
+		  (return (start-conversion
+			   client conv
+			   (if (find #\/ realname)
+			       realfull
+			     (safe-command-arg realname))))))
 	    (return (outline "550 ~A: No such file or directory." file))))
 
       (if (not (eq :file (excl::filesys-type fullpath)))
@@ -919,6 +1196,20 @@
 	  (return (values (cdr extcons)
 			  (subseq path 0 (- pathlen extlen))))))))
 
+;; Make PATH safe to pass as a file argument to an external program:
+;; it must not start with "-", or the program reads it as an option.
+;; (For example, with GNU tar 1.34, RETR "--files-from=LIST.tar" made tar
+;; archive the files named in LIST, wherever they were.)  Prefixing "./"
+;; names the same file.  This is used instead
+;; of "--" because conversion programs are configurable and not all of
+;; them understand "--".
+(defun safe-command-arg (path)
+  (if (and (plusp (length path))
+	   (char= (schar path 0) #\-))
+      (concatenate 'string "./" path)
+    path))
+
+;; FILE must already be safe (see safe-command-arg and cmd-retr).
 (defun start-conversion (client conversionvec file)
   (block nil
     (if (not (eq (client-type client) :image))
@@ -1145,11 +1436,8 @@
 		     (not (gethash msgfile (message-seen client))))
 		(progn
 		  (setf (gethash msgfile (message-seen client)) t)
-		  (ignore-errors 
-		   (with-open-file (f msgfile)
-		     (let (line)
-		       (while (setf line (read-line f nil nil))
-			      (outline "250-~A" line)))))))))
+		  ;; dump-msg enforces the type and size limits.
+		  (ignore-errors (dump-msg client "250" msgfile))))))
       
       (outline "250 ~S is the current directory." newpwd))))
 
@@ -1238,10 +1526,14 @@
   (concatenate 'string (ensure-trailing-slash directory) basename))
 
 ;; /home/dir/ is within /home/dir.
-;; 'parent' should not have a trailing slash.
+;; A trailing slash on 'parent' is stripped.
 ;; both 'dir' and 'parent' should be absolute names
+;; DIR is within PARENT if it equals PARENT or continues it with "/".
+;; A plain prefix test is wrong: it put /home/bobby within /home/bob,
+;; letting a user restricted to /home/bob reach /home/bobby.
 (defun within-dir-p (dir parent)
   (block nil
+    (setf parent (strip-trailing-slash parent))
     (if (string= parent "/")
 	(return t)) ;; everything is within the root directory
     (if (string= dir "/")
@@ -1250,12 +1542,18 @@
     (setf dir (strip-trailing-slash dir))
     (let ((parentlen (length parent))
 	  (dirlen (length dir)))
-      (if (< dirlen parentlen)
-	  (return nil))
-      (string= parent (subseq dir 0 parentlen)))))
-	  
+      (cond
+       ((< dirlen parentlen) nil)
+       ((= dirlen parentlen) (string= parent dir))
+       (t (and (string= parent dir :end2 parentlen)
+	       (char= (schar dir parentlen) #\/)))))))
+
+;; Both paths are canonicalized first (canonicalize-path signals an
+;; error on a relative path, which ends the session: fail closed), so
+;; that "//", "." or ".." in either one can't defeat the comparison.
 (defun out-of-bounds-p (client path)
-  (not (within-dir-p path (pwent-dir (pwent client)))))
+  (not (within-dir-p (canonicalize-path path)
+		     (canonicalize-path (pwent-dir (pwent client))))))
 
 (defun mode-file-type (mode)
   (case (logand mode *s-ifmt*)
@@ -1369,8 +1667,15 @@ like `make' that rely on file timestamps.
 		#'(lambda (p1 p2)
 		    (string< (namestring p1) (namestring p2))))))
 
+;; Guarded: (pathname-name p) can be nil or "" for some pathnames (e.g.
+;; directory pathnames), and schar on that would signal an error.  ACL
+;; 11's directory returns subdirectories with a name, so this wasn't
+;; seen in practice; the guard is defensive.
 (defun hidden-file-p (pathname)
-  (char= #\. (schar (pathname-name pathname) 0)))
+  (let ((name (pathname-name pathname)))
+    (and (stringp name)
+	 (plusp (length name))
+	 (char= #\. (schar name 0)))))
 
 (defun construct-directory-listing (dir prefix &key all long)
   "DIR should be the output of make-full-path.  It may contain
@@ -1467,10 +1772,14 @@ like `make' that rely on file timestamps.
 	(return (outline "550 ~A: Permission denied." file)))
     
     (outline "213-status of ~A:" file)
-    (with-external-command (stream 
-			    (concatenate 'vector 
-			      #.(vector "/bin/ls" "/bin/ls" "-la")
-			      (vector file)))
+    ;; Pass the canonical, bounds-checked path rather than the raw
+    ;; client string.  It is absolute, so it can't be taken as an
+    ;; option (previously "STAT -R /" etc. reached ls as options), and
+    ;; "--" ends ls's options as well.
+    (with-external-command (stream
+			    (concatenate 'vector
+			      #.(vector "/bin/ls" "/bin/ls" "-la" "--")
+			      (vector (make-full-path (pwd client) file))))
       (let (line)
 	(while (setf line (read-line stream nil nil))
 	       (outline "~A" line))))
@@ -1622,7 +1931,11 @@ like `make' that rely on file timestamps.
 		(incf pos))
 	      ;; end while
 
-	      (values (subseq cmdline (1+ pos)) ;; path
+	      ;; With no path after the options ("LIST -la"), pos = len and
+	      ;; (1+ pos) is past the end.  Standard CL makes that subseq an
+	      ;; error; ACL 11 returns "", so keep the start in bounds
+	      ;; rather than rely on that.
+	      (values (subseq cmdline (min (1+ pos) len)) ;; path
 		      long
 		      all))
        else ;; No apparent options.  
@@ -1659,32 +1972,43 @@ like `make' that rely on file timestamps.
       (if (not (probe-file fullpath))
 	  (return (outline "550 ~A: No such file or directory." from)))
       
-      (setf (rename-from client) from)
+      ;; Remember the canonical path that was bounds-checked, not the
+      ;; raw string.  The raw string was later handed to rename, which
+      ;; resolves it differently (ACL expands "~user/", the kernel
+      ;; resolves ".." physically), and relative to whatever the
+      ;; current directory is by the time RNTO arrives.
+      (setf (rename-from client) fullpath)
       (outline "350 File exists, ready for destination name"))))
 
 ;; Does the actual work.
 (defun cmd-rnto (client to)
   (block nil
-    (let ((fullpath (make-full-path (pwd client) to)))
-      
-      (if (null (rename-from client))
+    (let ((fullpath (make-full-path (pwd client) to))
+	  (from (rename-from client)))
+
+      (if (null from)
 	  (return (outline "503 Bad sequence of commands.")))
-      
+
+      ;; RNFR state is single-use, including when RNTO is refused.
+      (setf (rename-from client) nil)
+
       (if (and (anonymous client) *anonymous-rename-disabled*)
 	  (return (outline "553 Rename permission denied.")))
-      
+
       (if (and (restricted client) (out-of-bounds-p client fullpath))
-	  (return (outline "550 ~A: Permission denied." fullpath)))
-      
+	  (return (outline "550 ~A: Permission denied." to)))
+
+      ;; Use the canonical, bounds-checked paths (see cmd-rnfr).
       (handler-case
-	  (when (rename (rename-from client) to)
+	  (when (rename from fullpath)
 	    (outline "250 RNTO command successful."))
 	;; XXX -- rename generates syscall-errors, not file-errors.
 	(syscall-error (c)
-	  (outline "550 rename: ~A." 
-		   (strerror (excl::syscall-error-errno c)))))
-      
-      (setf (rename-from client) nil))))
+	  (outline "550 rename: ~A."
+		   (strerror (excl::syscall-error-errno c))))
+	(error (c)
+	  (ftp-log-client client "rename ~s to ~s failed: ~a~%" from fullpath c)
+	  (outline "550 rename failed."))))))
 
 (defun cmd-site (client cmdtail)
   (block nil
@@ -1703,12 +2027,14 @@ like `make' that rely on file timestamps.
     (let* ((spacepos (position #\space cmdtail))
 	   (mode (if spacepos (subseq cmdtail 0 spacepos)))
 	   (file (if spacepos (subseq cmdtail (1+ spacepos))))
-	   (fullpath (make-full-path (pwd client) file)))
+	   fullpath)
       (if (null spacepos)
 	  (return
 	    (outline "500 'SITE CHMOD ~A': Command not understood."
 		     cmdtail)))
-      
+      ;; Only now is FILE known to be a string.
+      (setf fullpath (make-full-path (pwd client) file))
+
       (if (and (restricted client) (out-of-bounds-p client fullpath))
 	  (return (outline "550 ~A: Permission denied." cmdtail)))
       
@@ -1721,7 +2047,9 @@ like `make' that rely on file timestamps.
 	  (return
 	    (outline "501 CHMOD: Mode value must be between 0 and 0777")))
       
-      (handler-case (chmod file mode)
+      ;; chmod the bounds-checked canonical path, not the raw string
+      ;; (see cmd-rnfr for why they can differ).
+      (handler-case (chmod fullpath mode)
 	(file-error (c)
 	  (return (outline "550 ~A: ~A." 
 			   file (strerror (excl::syscall-error-errno c))))))
@@ -1858,8 +2186,37 @@ trust 100%!  It gives them unfettered access to your files!")
 	  (detach-from-terminal :output-stream *logstream*
 				:error-output-stream *logstream*))))
 
+    (install-signal-handlers)
     (ftp-log "Allegro FTPd v~A started.~%" *ftpd-version*)
     (main-loop)))
+
+;; Without handlers, Allegro CL exits with status 1 on SIGTERM and
+;; SIGHUP.  systemd stops the service with SIGTERM (to the server and
+;; every session), so each stop was logged as a failure, and
+;; "systemctl reload" (SIGHUP) made the server exit, to be started
+;; again only because of Restart=always.
+;;
+;; SIGTERM: log it and exit 0.  SIGHUP: log it and keep running; there
+;; is nothing to reload, because each new session rereads the config
+;; file and reopens the logs (see ftpd-main).  Changes to *ftpport* or
+;; *interface* need a restart.  Sessions are forked from the server,
+;; so they inherit these handlers.
+(defun install-signal-handlers ()
+  (add-signal-handler
+   excl::*sigterm*
+   #'(lambda (&rest args)
+       (declare (ignore args))
+       (ignore-errors (ftp-log "Terminating on SIGTERM.~%"))
+       (exit 0 :no-unwind t :quiet t)))
+  (add-signal-handler
+   excl::*sighup*
+   #'(lambda (&rest args)
+       (declare (ignore args))
+       (ignore-errors
+	(ftp-log "SIGHUP ignored: new sessions reread ~a; restart to ~
+change the port or interface.~%"
+		 *configfile*))
+       t)))
 
 (defun load-config-file ()
   (when (probe-file *configfile*)

@@ -15,7 +15,8 @@ testport=8888
 
 ./aftpd/aftpd -t -d -f test.config -p $testport &
 pid=$!
-trap "kill -HUP $pid" 0
+# SIGTERM: SIGHUP no longer stops the server (see install-signal-handlers).
+trap "kill -TERM $pid" 0
 
 echo PID=$pid
 

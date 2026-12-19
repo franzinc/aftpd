@@ -13,6 +13,11 @@ Provides: ftpserver
 
 # Don't attempt to make the debuginfo package
 %define debug_package %{nil}
+# Don't make /usr/lib/.build-id links.  The aftpd executable is the
+# stock Allegro CL launcher, so its build ID is the same as every
+# other application built with the same ACL (e.g. checklinks), and
+# the links would conflict between those packages.
+%define _build_id_links none
 
 %description
 Allegro FTPd is an FTP server for Linux written in Allegro
@@ -52,19 +57,34 @@ rm -rf $RPM_BUILD_ROOT
 %config(noreplace) /etc/logrotate.d/aftpd
 %doc BUGS readme.txt binary-license.txt
 
+# The service is a systemd unit (there is no /etc/init.d script), so
+# these use systemctl.  chkconfig only handles SysV init scripts:
+# "chkconfig --add aftpd" failed with "error reading information on
+# service aftpd" and made %post fail.  $1 is the number of aftpd
+# packages installed after the operation: 1 for a fresh install, 2
+# for an upgrade, 0 for an erase.
+
 %post
-/sbin/chkconfig --add aftpd
+systemctl daemon-reload > /dev/null 2>&1 || :
+if [ $1 -eq 1 ]; then
+    # Fresh install: enable at boot, as "chkconfig --add" was meant to.
+    # An upgrade leaves the enabled/disabled state alone.
+    systemctl enable aftpd.service > /dev/null 2>&1 || :
+fi
+exit 0
 
 %preun
-if [ $1 = 0 ]; then
-    /sbin/service aftpd stop > /dev/null 2>&1
-    /sbin/chkconfig --del aftpd
+if [ $1 -eq 0 ]; then
+    systemctl stop aftpd.service > /dev/null 2>&1 || :
+    systemctl disable aftpd.service > /dev/null 2>&1 || :
 fi
 exit 0
 
 %postun
-if [ "$1" != 0 ]; then
-    /sbin/service aftpd condrestart 2>&1 > /dev/null
+systemctl daemon-reload > /dev/null 2>&1 || :
+if [ $1 -ge 1 ]; then
+    # Upgrade: restart if it was running, so the new version is used.
+    systemctl try-restart aftpd.service > /dev/null 2>&1 || :
 fi
 exit 0
 

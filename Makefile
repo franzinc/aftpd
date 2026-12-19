@@ -50,7 +50,7 @@ SUSE92 := $(shell rpm -q suse-release-9.2 >/dev/null && echo yes)
 
 DOC_FILES = BUGS readme.txt binary-license.txt
 SOURCEFILES = $(DOC_FILES) \
-	config.cl ftpd.cl ipaddr.cl load.cl Makefile \
+	config.cl ftpd.cl ipaddr.cl load.cl tests.cl test.config test.sh Makefile \
 	rfc0959.txt S99aftpd aftpd.service rc.aftpd.sh aftpd.logrotate
 
 ifeq ($(at_franz),t)
@@ -144,7 +144,16 @@ dist: FORCE
 	fi
 	cp -p RPMS/$(ARCH)/aftpd-$(version)-*.rpm $(DISTDIR)
 
-test: FORCE
+test: test-unit
 	./test.sh
+
+# Security tests (tests.cl).  test-unit needs no special privileges.
+# test-privileged must be run as root, e.g. in a disposable container;
+# it creates no accounts and changes no system files (see tests.cl).
+test-unit: FORCE
+	$(LISP) -batch -q -L load.cl -L tests.cl -e '(run-tests)' -kill
+
+test-privileged: FORCE
+	$(LISP) -batch -q -L load.cl -L tests.cl -e '(run-tests :privileged t)' -kill
 
 FORCE:

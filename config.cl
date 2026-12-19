@@ -6,8 +6,30 @@
 (defparameter *ftpdataport* 20)
 
 ;; The number of ftp connections is limited to *maxusers*.  If *maxusers*
-;; is 'nil' (the default), then there is no limit.
-(defparameter *maxusers* nil) 
+;; is 'nil', then there is no limit.  The limit is checked both when a
+;; client connects and when it logs in.  Every connection is a separate
+;; Lisp process, so 'nil' lets anyone exhaust the machine's memory with
+;; idle unauthenticated connections; the default is therefore 50.
+(defparameter *maxusers* 50)
+
+;; Accounts that may never log in, even with the right password.  Login
+;; attempts fail exactly as a wrong password does.  FTP sends passwords
+;; in the clear, so root should always be listed.  Note that the
+;; anonymous names map to *anonymous-ftp-account*, so listing that
+;; account here disables anonymous FTP.
+(defparameter *denied-users* '("root"))
+
+;; After login, aFTPd permanently gives up root and runs as the user
+;; (real, effective and saved uid/gid).  It can then no longer bind
+;; port 20 (*ftpdataport*), so active-mode (PORT) data connections come
+;; from an unprivileged port; FTP clients accept this.
+;; Setting this to 't' restores the old behavior: only the effective
+;; uid is changed, and root is regained briefly to bind port 20.  That
+;; is much less safe: any code that runs in the session process, or in
+;; a program it runs (conversions, ls), can become root again and break
+;; out of the anonymous FTP chroot.  Use 't' only if something between
+;; you and your clients (such as an old firewall) requires port 20.
+(defparameter *retain-root-for-port-20* nil)
 
 ;; *toomanymsg* specifes the path to a text file to be transmitted
 ;; along with the usual "Connection limit exceeded" message.
@@ -126,6 +148,9 @@
 ;; run-shell-command.  This is very important for security.
 ;; See the 'Security notes' section of the README file for additional
 ;; information regarding conversions security.
+;; aFTPd makes sure the file name passed to these programs can't start
+;; with "-", so it can't be read as an option.  Note that zip's "-r"
+;; follows symbolic links (add "-y" to store them as links instead).
 (defparameter *conversions*
     '((".tar.bz2" . #("/bin/tar" "cjf" "-"))
       (".tar.gz" . #("/bin/tar" "czf" "-"))

@@ -255,6 +255,21 @@ to audit the security of this FTP server, it is recommended that you
 examine the make-full-path and glob functions (and their callers and
 callees).
 
+Privileges: after a user logs in, aFTPd permanently changes to that
+user's uid and gid, so nothing in the session (including conversion
+programs) can become root again or break out of the anonymous FTP
+chroot.  As a result, active-mode (PORT) data connections come from an
+unprivileged port rather than port 20.  Setting
+*retain-root-for-port-20* to 't' restores port 20 at the cost of this
+protection; see config.cl.
+
+Other settings that matter for security (see config.cl):
+*denied-users* (accounts that may never log in; root by default) and
+*maxusers* (connection limit, also enforced before login; 50 by
+default).  Accounts whose password field is empty or locked ("!" or
+"*") can't log in.  Commands containing control characters are
+rejected.
+
 *******************************************************************************
 4. *pasvipaddrs* example and information.
 

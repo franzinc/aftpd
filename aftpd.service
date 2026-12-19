@@ -7,7 +7,10 @@ After=network.target
 Type=forking
 Restart=always
 ExecStart=/usr/sbin/aftpd
-ExecStop=/usr/bin/kill `/usr/sbin/pidof /usr/sbin/aftpd`
+# No ExecStop: systemd's default sends SIGTERM to the server and its
+# sessions, and aftpd exits 0 on SIGTERM.  (The old ExecStop used
+# backticks, which systemd doesn't expand, so it always failed.)
+# SIGHUP only logs a note: each new session rereads /etc/aftpd.cl.
 ExecReload=/usr/bin/kill -HUP $MAINPID
 
 [Install]
